@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Respiratory Tracking dari Gerak Bahu</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--paper:#F2F4F0;--panel:#FBFCFA;--ink:#15262E;--muted:#5E7079;--line:#D3DBD6;--signal:#0B7A75;--raw:#9AA8AE;--alert:#B4441F;box-sizing:border-box}
+*,*::before,*::after{box-sizing:inherit}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif}
+main{max-width:1180px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:1.6rem;font-weight:800;margin:0 0 4px;letter-spacing:-.01em}
+.sub{color:var(--muted);margin:0 0 16px;max-width:70ch}
+.grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:16px}
+@media(max-width:860px){.grid{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+canvas{width:100%;height:auto;display:block;border-radius:6px;background:#E4E9E5}
+#cv{touch-action:none;cursor:crosshair}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+button{font:inherit;font-weight:600;border:1px solid var(--ink);background:var(--panel);color:var(--ink);padding:7px 14px;border-radius:6px;cursor:pointer}
+button.on{background:var(--ink);color:#fff}
+button:focus-visible,input:focus-visible{outline:3px solid var(--signal);outline-offset:2px}
+.seg{display:flex}.seg button:first-child{border-radius:6px 0 0 6px}.seg button:last-child{border-radius:0 6px 6px 0;margin-left:-1px}
+.rate{display:flex;align-items:baseline;gap:10px}
+#bpm{font-size:4.2rem;font-weight:800;line-height:1;color:var(--signal);font-variant-numeric:tabular-nums}
+#bpm.weak{color:var(--raw)}
+.unit{color:var(--muted);font-weight:600}
+#status{margin:6px 0 0;color:var(--muted);min-height:1.5em}
+#status.warn{color:var(--alert)}
+.opts{display:grid;grid-template-columns:1fr 1fr;gap:4px 14px;margin:12px 0 4px}
+.opts label{display:flex;gap:8px;align-items:center;font-size:.95rem}
+.win{display:flex;gap:10px;align-items:center;font-size:.95rem;margin-top:6px}
+.tips{font-size:.92rem;color:var(--muted);margin:10px 0 0;padding-left:18px}
+.tips li{margin:2px 0}
+.note{font-size:.85rem;color:var(--muted);margin-top:10px}
+</style>
+</head>
+<body>
+<main>
+<h1>Respiratory Tracking dari Gerak Bahu</h1>
+<p class="sub">Kamera membaca naik-turun bahu saat kamu bernapas, lalu app menghitung napas per menit. Video diproses di browser dan tidak pernah dikirim atau disimpan.</p>
+
+<div class="grid">
+  <section class="panel" aria-label="Video">
+    <div class="bar">
+      <button id="start">Nyalakan kamera</button>
+      <select id="cam" hidden aria-label="Pilih kamera" style="font:inherit;padding:7px;border-radius:6px;max-width:220px"></select>
+      <div class="seg" role="group" aria-label="Metode tracking">
+        <button id="mA" class="on">A · Klasik (optical flow)</button>
+        <button id="mB">B · Pose (MediaPipe)</button>
+      </div>
+    </div>
+    <canvas id="cv" width="640" height="480"></canvas>
+    <video id="vid" playsinline muted hidden></video>
+    <ul class="tips">
+      <li>Duduk tegak, wajah dan kedua bahu terlihat penuh di kamera, jarak ±60–80 cm.</li>
+      <li>Pakai cahaya merata dan baju polos yang kontras dengan latar. Diam sebentar sampai angka muncul.</li>
+      <li>Metode A: seret di video untuk memindahkan kotak ke garis bahu (kotak oranye).</li>
+    </ul>
+  </section>
+
+  <section class="panel" aria-label="Hasil">
+    <div class="rate"><span id="bpm" aria-live="polite">—</span><span class="unit">napas/menit</span></div>
+    <p id="status">Nyalakan kamera untuk mulai.</p>
+    <canvas id="chart" width="640" height="300" aria-label="Grafik sinyal napas 30 detik terakhir"></canvas>
+    <div class="opts" role="group" aria-label="Preprocessing">
+      <label><input type="checkbox" data-opt="eq" checked> Ekualisasi histogram (A)</label>
+      <label><input type="checkbox" data-opt="norm" checked> Normalisasi lebar bahu (B)</label>
+      <label><input type="checkbox" data-opt="detrend" checked> Detrend</label>
+      <label><input type="checkbox" data-opt="smooth" checked> Moving average</label>
+      <label><input type="checkbox" data-opt="bp" checked> Band-pass 0,1–0,7 Hz</label>
+    </div>
+    <div class="win"><label for="win">Jendela FFT</label><input id="win" type="range" min="15" max="30" value="20"><span id="winv">20 dtk</span></div>
+    <div class="bar" style="margin-top:12px"><button id="save">Simpan grafik (PNG)</button><span class="note" id="fps"></span></div>
+    <p class="note">Matikan/nyalakan opsi preprocessing sambil berjalan untuk melihat pengaruhnya pada grafik bawah dan angka laju napas.</p>
+  </section>
+</div>
+</main>
+
+<script>
+const FS=15, MINS=12, F0=0.1, F1=0.7, SPAN=30;
+const $=id=>document.getElementById(id);
+const cv=$('cv'), ctx=cv.getContext('2d',{willReadFrequently:true}), vid=$('vid');
+const chart=$('chart'), cc=chart.getContext('2d');
+const opt={eq:true,norm:true,detrend:true,smooth:true,bp:true};
+let method='A', started=false, lm=null, lmLoading=false, lastLM=null;
+let roi={x:120,y:330,w:400,h:110}, prev=null, cum=0, samples=[], cache=null, bpm=null, conf=0, msg='';
+let frames=[];
+
+/* ---------- UI ---------- */
+document.querySelectorAll('[data-opt]').forEach(el=>el.addEventListener('change',()=>{
+  opt[el.dataset.opt]=el.checked;
+  if(el.dataset.opt==='eq'||el.dataset.opt==='norm') resetSignal();
+}));
+$('win').addEventListener('input',e=>$('winv').textContent=e.target.value+' dtk');
+$('mA').onclick=()=>setMethod('A'); $('mB').onclick=()=>setMethod('B');
+$('save').onclick=()=>{const a=document.createElement('a');a.download='grafik-napas-'+method+'.png';a.href=chart.toDataURL('image/png');a.click();};
+$('start').onclick=startCam;
+
+function setStatus(t,warn){const s=$('status');s.textContent=t;s.className=warn?'warn':'';}
+function resetSignal(){samples=[];cache=null;prev=null;cum=0;bpm=null;conf=0;showBpm();}
+function setMethod(m){
+  method=m; $('mA').classList.toggle('on',m==='A'); $('mB').classList.toggle('on',m==='B');
+  resetSignal(); lastLM=null;
+  if(m==='B'&&!lm&&!lmLoading) loadPose();
+}
+function showBpm(){const b=$('bpm');b.textContent=bpm==null?'—':Math.round(bpm);b.className=(bpm!=null&&conf<0.3)?'weak':'';}
+
+/* ---------- Kamera ---------- */
+async function openCam(id){
+  if(vid.srcObject)vid.srcObject.getTracks().forEach(t=>t.stop());
+  const v={width:640,height:480};
+  if(id)v.deviceId={exact:id};else v.facingMode='user';
+  const s=await navigator.mediaDevices.getUserMedia({video:v,audio:false});
+  vid.srcObject=s;await vid.play();return s;
+}
+async function startCam(){
+  try{
+    const s=await openCam();
+    const devs=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+    const sel=$('cam'), cur=s.getVideoTracks()[0].getSettings().deviceId;
+    sel.innerHTML=devs.map((d,i)=>`<option value="${d.deviceId}">${d.label||'Kamera '+(i+1)}</option>`).join('');
+    const pref=devs.find(d=>!/droidcam|obs|virtual|iriun|epoccam|camo/i.test(d.label));
+    if(pref&&pref.deviceId!==cur)await openCam(pref.deviceId);
+    sel.value=pref?pref.deviceId:cur; sel.hidden=devs.length<2;
+    sel.onchange=async()=>{await openCam(sel.value);resetSignal();};
+    started=true; $('start').hidden=true;
+    setStatus('Mengumpulkan data…'); if(method==='B'&&!lm) loadPose();
+    requestAnimationFrame(loop); setInterval(process,250); setInterval(estimate,1000);
+  }catch(e){setStatus('Kamera tidak bisa dibuka. Izinkan akses kamera dan buka lewat https://.',true);}
+}
+async function loadPose(){
+  lmLoading=true; msg='Memuat model pose…';
+  try{
+    const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const m=await import(V+'/vision_bundle.mjs');
+    const fs=await m.FilesetResolver.forVisionTasks(V+'/wasm');
+    const model='https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+    const mk=d=>m.PoseLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:model,delegate:d},runningMode:'VIDEO',numPoses:1});
+    try{lm=await mk('GPU');}catch(_){lm=await mk('CPU');}
+    msg='';
+  }catch(e){msg='Model pose gagal dimuat. Periksa koneksi internet.';}
+  lmLoading=false;
+}
+
+/* ---------- Tracking ---------- */
+function loop(){
+  if(vid.readyState>=2){
+    ctx.save();ctx.scale(-1,1);ctx.drawImage(vid,-640,0,640,480);ctx.restore();
+    const t=performance.now()/1000;
+    const v=method==='A'?trackA():trackB();
+    if(v!==null){samples.push({t,v});while(samples.length&&samples[0].t<t-SPAN-10)samples.shift();
+      frames.push(t);while(frames.length&&frames[0]<t-2)frames.shift();}
+    drawOverlay(); drawChart();
+  }
+  requestAnimationFrame(loop);
+}
+
+/* Metode A: Lucas-Kanade satu translasi vertikal pada ROI.
+   Iy = gradien vertikal, It = beda antar frame, dy = -sum(Iy*It)/sum(Iy^2). */
+function trackA(){
+  const {x,y,w,h}=roi, d=ctx.getImageData(x,y,w,h).data, n=w*h;
+  let g=new Float32Array(n);
+  for(let i=0;i<n;i++)g[i]=.299*d[i*4]+.587*d[i*4+1]+.114*d[i*4+2];
+  if(opt.eq)g=equalize(g);
+  g=blur3(g,w,h);
+  if(prev&&prev.length===n){
+    let num=0,den=0;
+    for(let r=1;r<h-1;r++)for(let c=1;c<w-1;c++){
+      const i=r*w+c, iy=(g[i+w]-g[i-w])/2, it=g[i]-prev[i];
+      num+=iy*it; den+=iy*iy;
+    }
+    if(den>1e-3){const dy=Math.max(-3,Math.min(3,-num/den));cum+=dy;}
+  }
+  prev=g;
+  return -cum; // naik = positif
+}
+function equalize(g){
+  const hist=new Uint32Array(256);for(const v of g)hist[v|0]++;
+  const cdf=new Float32Array(256);let s=0;for(let i=0;i<256;i++){s+=hist[i];cdf[i]=s;}
+  let m=0;while(!cdf[m])m++; const tot=g.length-cdf[m]||1;
+  return g.map(v=>(cdf[v|0]-cdf[m])/tot*255);
+}
+function blur3(g,w,h){
+  const o=new Float32Array(g.length);
+  for(let r=1;r<h-1;r++)for(let c=1;c<w-1;c++){const i=r*w+c;
+    o[i]=(g[i-w-1]+g[i-w]+g[i-w+1]+g[i-1]+g[i]+g[i+1]+g[i+w-1]+g[i+w]+g[i+w+1])/9;}
+  return o;
+}
+
+/* Metode B: rata-rata y landmark bahu kiri(11) & kanan(12), dibagi lebar bahu. */
+function trackB(){
+  if(!lm){return null;}
+  const r=lm.detectForVideo(vid,performance.now()), p=r.landmarks&&r.landmarks[0];
+  if(!p){lastLM=null;return null;}
+  const a=p[11],b=p[12];
+  if((a.visibility??1)<.5||(b.visibility??1)<.5){lastLM=null;return null;}
+  lastLM=[a,b];
+  const wd=Math.hypot((a.x-b.x)*640,(a.y-b.y)*480)||1, y=(a.y+b.y)/2*480;
+  return -(opt.norm?y/wd:y);
+}
+
+/* ---------- Preprocessing & estimasi ---------- */
+const mean=x=>x.reduce((s,v)=>s+v,0)/x.length;
+function movavg(x,w){
+  const n=x.length,c=[0];for(const v of x)c.push(c[c.length-1]+v);const h=w>>1;
+  return x.map((_,i)=>{const a=Math.max(0,i-h),b=Math.min(n,i+h+1);return(c[b]-c[a])/(b-a);});
+}
+function biquad(type,fc,Q=.7071){
+  const w=2*Math.PI*fc/FS,c=Math.cos(w),al=Math.sin(w)/(2*Q);let b0,b1,b2;
+  if(type==='lp'){b0=(1-c)/2;b1=1-c;b2=b0;}else{b0=(1+c)/2;b1=-(1+c);b2=b0;}
+  const a0=1+al;return[b0/a0,b1/a0,b2/a0,-2*c/a0,(1-al)/a0];
+}
+function runBQ(x,[b0,b1,b2,a1,a2]){
+  const y=new Array(x.length);let x1=0,x2=0,y1=0,y2=0;
+  for(let i=0;i<x.length;i++){const v=b0*x[i]+b1*x1+b2*x2-a1*y1-a2*y2;y[i]=v;x2=x1;x1=x[i];y2=y1;y1=v;}
+  return y;
+}
+const filt=(x,c)=>runBQ(x,c).reverse(); // dipanggil dua kali = zero-phase
+function bandpass(x){
+  for(const c of[biquad('hp',F0),biquad('lp',F1)]){x=filt(filt(x,c),c);}
+  return x;
+}
+function resample(N,tEnd){
+  const out=new Array(N);let j=0;
+  for(let k=0;k<N;k++){
+    const t=tEnd-(N-1-k)/FS;
+    while(j<samples.length-2&&samples[j+1].t<t)j++;
+    const a=samples[j],b=samples[j+1],u=b.t>a.t?Math.min(1,Math.max(0,(t-a.t)/(b.t-a.t))):0;
+    out[k]=a.v+u*(b.v-a.v);
+  }
+  return out;
+}
+function process(){
+  if(samples.length<10)return;
+  const tEnd=samples[samples.length-1].t, span=Math.min(SPAN,tEnd-samples[0].t), N=Math.floor(span*FS);
+  if(N<FS*3)return;
+  const raw=resample(N,tEnd), m=mean(raw);
+  let x=raw.map(v=>v-m);
+  if(opt.detrend){const t=movavg(x,Math.round(FS*6));x=x.map((v,i)=>v-t[i]);}
+  if(opt.smooth)x=movavg(x,Math.round(FS*.4));
+  if(opt.bp)x=bandpass(x);
+  cache={raw:raw.map(v=>v-m),proc:x,span};
+}
+function estimate(){
+  if(!started)return;
+  const fps=frames.length/2; $('fps').textContent=fps?`${fps.toFixed(0)} FPS`:'';
+  if(method==='B'&&msg){setStatus(msg,/gagal/.test(msg));return;}
+  if(!cache){setStatus(method==='B'?'Bahu belum terdeteksi. Pastikan kedua bahu terlihat.':'Mengumpulkan data…',method==='B');return;}
+  if(cache.span<MINS){setStatus(`Mengumpulkan data… ${Math.floor(cache.span)}/${MINS} dtk`);return;}
+  const n=Math.min(cache.proc.length,Math.floor(+$('win').value*FS));
+  let x=cache.proc.slice(-n);const m=mean(x);
+  x=x.map((v,i)=>(v-m)*(0.54-0.46*Math.cos(2*Math.PI*i/(n-1)))); // Hamming
+  const F=[],P=[];
+  for(let f=F0;f<=F1+1e-9;f+=0.005){
+    let re=0,im=0;for(let i=0;i<n;i++){const a=2*Math.PI*f*i/FS;re+=x[i]*Math.cos(a);im+=x[i]*Math.sin(a);}
+    F.push(f);P.push(re*re+im*im);
+  }
+  let k=0;for(let i=1;i<P.length;i++)if(P[i]>P[k])k=i;
+  const tot=P.reduce((s,v)=>s+v,0)||1;
+  let near=0;for(let i=0;i<P.length;i++)if(Math.abs(F[i]-F[k])<=0.06)near+=P[i];
+  conf=near/tot;
+  const est=F[k]*60;
+  bpm=bpm==null?est:0.7*bpm+0.3*est;
+  showBpm();
+  if(conf<0.3)setStatus('Sinyal belum stabil. Diam, tegakkan badan, dan pastikan bahu terlihat.',true);
+  else setStatus(`Stabil · puncak spektrum ${F[k].toFixed(2)} Hz`);
+}
+
+/* ---------- Gambar ---------- */
+function drawOverlay(){
+  if(method==='A'){
+    ctx.lineWidth=2;ctx.strokeStyle='#F08A24';ctx.strokeRect(roi.x,roi.y,roi.w,roi.h);
+  }else if(lastLM){
+    ctx.fillStyle='#19D3C5';ctx.strokeStyle='#19D3C5';ctx.lineWidth=3;
+    const pts=lastLM.map(p=>[(1-p.x)*640,p.y*480]);
+    ctx.beginPath();ctx.moveTo(...pts[0]);ctx.lineTo(...pts[1]);ctx.stroke();
+    for(const[p,q]of pts){ctx.beginPath();ctx.arc(p,q,7,0,7);ctx.fill();}
+  }
+}
+function trace(arr,color,top,h,label){
+  cc.fillStyle=color;cc.font='600 14px Figtree,system-ui,sans-serif';cc.fillText(label,10,top+16);
+  cc.strokeStyle='#D3DBD6';cc.lineWidth=1;cc.beginPath();cc.moveTo(0,top+h/2+8);cc.lineTo(640,top+h/2+8);cc.stroke();
+  if(!arr||arr.length<2)return;
+  let lo=Infinity,hi=-Infinity;for(const v of arr){if(v<lo)lo=v;if(v>hi)hi=v;}
+  const rg=(hi-lo)||1, W=SPAN*FS, x0=640-(arr.length/W)*640;
+  cc.strokeStyle=color;cc.lineWidth=2;cc.beginPath();
+  arr.forEach((v,i)=>{const px=x0+i/W*640,py=top+h-6-((v-lo)/rg)*(h-34);i?cc.lineTo(px,py):cc.moveTo(px,py);});
+  cc.stroke();
+}
+function drawChart(){
+  cc.fillStyle='#E4E9E5';cc.fillRect(0,0,640,300);
+  trace(cache&&cache.raw,'#6F8088',0,150,'Sinyal mentah');
+  trace(cache&&cache.proc,'#0B7A75',150,150,'Setelah preprocessing');
+  cc.fillStyle='#5E7079';cc.font='12px Figtree,system-ui,sans-serif';cc.fillText('30 dtk terakhir →',536,292);
+}
+
+/* ---------- Pilih ROI (Metode A) ---------- */
+let drag=null;
+const pos=e=>{const r=cv.getBoundingClientRect();return[(e.clientX-r.left)*640/r.width,(e.clientY-r.top)*480/r.height];};
+cv.addEventListener('pointerdown',e=>{if(method!=='A')return;drag=pos(e);cv.setPointerCapture(e.pointerId);});
+cv.addEventListener('pointermove',e=>{
+  if(!drag)return;const[x,y]=pos(e);
+  const x0=Math.max(0,Math.min(drag[0],x)),y0=Math.max(0,Math.min(drag[1],y));
+  const x1=Math.min(640,Math.max(drag[0],x)),y1=Math.min(480,Math.max(drag[1],y));
+  if(x1-x0>40&&y1-y0>30){roi={x:Math.round(x0),y:Math.round(y0),w:Math.round(x1-x0),h:Math.round(y1-y0)};prev=null;}
+});
+cv.addEventListener('pointerup',()=>{if(drag){drag=null;resetSignal();}});
+</script>
+</body>
+</html>
